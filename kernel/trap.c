@@ -68,6 +68,8 @@ usertrap(void)
     syscall();
   } else if ((which_dev = devintr()) != 0) {
     // ok
+  } else if (r_scause() == 15 && cowfault(p->pagetable, r_stval()) != 0) {
+    // write to a copy-on-write page
   } else if ((r_scause() == 15 || r_scause() == 13) &&
              vmfault(p->pagetable, p->sz, r_stval(),
                      (r_scause() == 13) ? 1 : 0) != 0) {
@@ -82,8 +84,10 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  if (which_dev == 2) {
+    schedtick();
     yield();
+  }
 
   prepare_return();
 
@@ -154,8 +158,10 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  if (which_dev == 2 && myproc() != 0) {
+    schedtick();
     yield();
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -170,7 +176,10 @@ clockintr()
     acquire(&tickslock);
     ticks++;
     wakeup(&ticks);
+    int boost = (ticks % BOOSTTICKS == 0);
     release(&tickslock);
+    if (boost)
+      schedboost();
   }
 
   // ask for the next timer interrupt. this also clears

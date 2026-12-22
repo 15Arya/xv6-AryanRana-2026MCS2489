@@ -18,9 +18,15 @@ struct run {
   struct run *next;
 };
 
+#define PAGEIDX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE)
+#define NPAGES      PAGEIDX(PHYSTOP)
+
 struct {
   struct spinlock lock;
   struct run *freelist;
+  uint64 nfree;
+  uint64 ntotal;
+  int ref[NPAGES]; // how many page tables use each page
 } kmem;
 
 void
@@ -35,14 +41,46 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char *)PGROUNDUP((uint64)pa_start);
-  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE)
+  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) {
+    kmem.ref[PAGEIDX(p)] = 1; // kfree() drops this to zero
+    kmem.ntotal++;
     kfree(p);
+  }
 }
 
-// Free the page of physical memory pointed at by pa,
-// which normally should have been returned by a
-// call to kalloc().  (The exception is when
-// initializing the allocator; see kinit above.)
+// Add a reference to an allocated page.
+void
+kref(void *pa)
+{
+  acquire(&kmem.lock);
+  if (kmem.ref[PAGEIDX(pa)] < 1)
+    panic("kref");
+  kmem.ref[PAGEIDX(pa)]++;
+  release(&kmem.lock);
+}
+
+int
+krefcount(void *pa)
+{
+  acquire(&kmem.lock);
+  int n = kmem.ref[PAGEIDX(pa)];
+  release(&kmem.lock);
+  return n;
+}
+
+void
+kmemstat(uint64 *nfree, uint64 *ntotal)
+{
+  acquire(&kmem.lock);
+  *nfree = kmem.nfree;
+  *ntotal = kmem.ntotal;
+  release(&kmem.lock);
+}
+
+// Drop one reference to the page of physical memory pointed at by pa,
+// and free the page if that was the last one. The page normally
+// should have been returned by a call to kalloc().  (The exception is
+// when initializing the allocator; see kinit above.)
 void
 kfree(void *pa)
 {
@@ -50,6 +88,14 @@ kfree(void *pa)
 
   if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&kmem.lock);
+  if (kmem.ref[PAGEIDX(pa)] < 1)
+    panic("kfree: ref");
+  int left = --kmem.ref[PAGEIDX(pa)];
+  release(&kmem.lock);
+  if (left > 0)
+    return; // someone else still uses this page
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -59,6 +105,7 @@ kfree(void *pa)
   acquire(&kmem.lock);
   r->next = kmem.freelist;
   kmem.freelist = r;
+  kmem.nfree++;
   release(&kmem.lock);
 }
 
@@ -72,8 +119,11 @@ kalloc(void)
 
   acquire(&kmem.lock);
   r = kmem.freelist;
-  if (r)
+  if (r) {
     kmem.freelist = r->next;
+    kmem.nfree--;
+    kmem.ref[PAGEIDX(r)] = 1;
+  }
   release(&kmem.lock);
 
   if (r)

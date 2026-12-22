@@ -1,6 +1,9 @@
 #define SBRK_ERROR ((char *)-1)
+#define MAP_FAILED ((void *)-1)
 
 struct stat;
+struct pstat;
+struct sysinfo;
 
 // system calls
 int fork(void);
@@ -25,6 +28,11 @@ char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
 int sync(void);
+void *mmap(void *, int, int, int, int, int);
+int munmap(void *);
+int strace(uint64);
+int pstat(struct pstat *, int);
+int sysinfo(struct sysinfo *);
 
 // ulib.c
 int stat(const char *, struct stat *);

@@ -43,3 +43,8 @@ entry("sbrk");
 entry("pause");
 entry("uptime");
 entry("sync");
+entry("mmap");
+entry("munmap");
+entry("strace");
+entry("pstat");
+entry("sysinfo");

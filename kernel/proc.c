@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pstat.h"
 
 struct cpu cpus[NCPU];
 
@@ -124,6 +125,13 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->queue = 0;
+  p->slice = 0;
+  p->lastrun = 0;
+  p->cputicks = 0;
+  p->nsched = 0;
+  p->cowfaults = 0;
+  p->tracemask = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -240,7 +248,7 @@ growproc(int n)
 
   sz = p->sz;
   if (n > 0) {
-    if (sz + n > TRAPFRAME) {
+    if (sz + n > usertop(p)) {
       return -1;
     }
     if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
@@ -267,13 +275,21 @@ kfork(void)
     return -1;
   }
 
-  // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+  // Share user memory with the child, copy-on-write.
+  if (uvmshare(p->pagetable, np->pagetable, 0, p->sz, 1) < 0) {
     freeproc(np);
     release(&np->lock);
     return -1;
   }
   np->sz = p->sz;
+
+  // Share mmap regions with the child.
+  if (vmafork(p, np) < 0) {
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
+  np->tracemask = p->tracemask;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -329,6 +345,9 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  // Write back and remove mmap regions.
+  vmafreeall(p, p->pagetable);
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
@@ -418,6 +437,75 @@ kwait(uint64 addr)
   }
 }
 
+// Ticks a process may use at each MLFQ level before it moves down.
+static int quantum[NQUEUE] = {1, 2, 4};
+
+// Orders processes within a level: the smallest p->lastrun goes first.
+static uint64 schedclock;
+
+// Pick the next process to run: the highest non-empty level first,
+// then whoever has waited longest. Returns 0 if nothing is runnable.
+// The result can be stale by the time the caller locks it.
+static struct proc *
+pickproc(void)
+{
+  struct proc *p, *best = 0;
+  int queue = 0;
+  uint64 lastrun = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+#ifdef SCHED_RR
+      int q = 0; // plain round robin: everyone is on one level
+#else
+      int q = p->queue;
+#endif
+      if (best == 0 || q < queue || (q == queue && p->lastrun < lastrun)) {
+        best = p;
+        queue = q;
+        lastrun = p->lastrun;
+      }
+    }
+    release(&p->lock);
+  }
+  return best;
+}
+
+// Charge the current process for one timer tick, and move it down a
+// level once its quantum is used up. The slice is not reset when a
+// process sleeps, so sleeping just before a tick doesn't cheat.
+void
+schedtick(void)
+{
+  struct proc *p = myproc();
+
+  acquire(&p->lock);
+  p->cputicks++;
+  p->slice++;
+  if (p->slice >= quantum[p->queue]) {
+    p->slice = 0;
+    if (p->queue < NQUEUE - 1)
+      p->queue++;
+  }
+  release(&p->lock);
+}
+
+// Move every process back to the top level, so that CPU-bound
+// processes can't starve.
+void
+schedboost(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    p->queue = 0;
+    p->slice = 0;
+    release(&p->lock);
+  }
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -441,31 +529,32 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
-      release(&p->lock);
-    }
-    if (found == 0) {
+    if ((p = pickproc()) == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
+      continue;
     }
+
+    acquire(&p->lock);
+    // Another CPU may have taken p since pickproc() looked at it.
+    if (p->state == RUNNABLE) {
+      // Switch to chosen process.  It is the process's job
+      // to release its lock and then reacquire it
+      // before jumping back to us.
+      p->state = RUNNING;
+      p->lastrun = __atomic_add_fetch(&schedclock, 1, __ATOMIC_RELAXED);
+      p->nsched++;
+      c->proc = p;
+      swtch(&c->context, &p->context);
+
+      // Don't re-enable interrupts on release.
+      mycpu()->intena = 0;
+
+      // Process is done running for now.
+      // It should have changed its p->state before coming back.
+      c->proc = 0;
+    }
+    release(&p->lock);
   }
 }
 
@@ -700,4 +789,41 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+// Copy up to max struct pstats, one per live process, to user address
+// addr. Returns how many were copied, or -1.
+int
+kpstat(uint64 addr, int max)
+{
+  struct proc *p, *me = myproc();
+  struct pstat st;
+  int n = 0;
+
+  for (p = proc; p < &proc[NPROC] && n < max; p++) {
+    acquire(&wait_lock); // for p->parent
+    acquire(&p->lock);
+    int live = (p->state != UNUSED);
+    if (live) {
+      memset(&st, 0, sizeof(st)); // don't leak kernel stack in padding
+      st.pid = p->pid;
+      st.ppid = p->parent ? p->parent->pid : 0;
+      st.state = p->state;
+      st.queue = p->queue;
+      st.cputicks = p->cputicks;
+      st.nsched = p->nsched;
+      st.cowfaults = p->cowfaults;
+      st.sz = p->sz;
+      safestrcpy(st.name, p->name, sizeof(st.name));
+    }
+    release(&p->lock);
+    release(&wait_lock);
+    if (!live)
+      continue;
+    if (copyout(me->pagetable, me->sz, addr + n * sizeof(st), (char *)&st,
+                sizeof(st)) < 0)
+      return -1;
+    n++;
+  }
+  return n;
 }

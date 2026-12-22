@@ -12,3 +12,6 @@
 #define FSSIZE      2000              // size of file system in blocks
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
+#define NVMA        8                 // mmap regions per process
+#define NQUEUE      3                 // MLFQ priority levels, 0 is highest
+#define BOOSTTICKS  50                // ticks between MLFQ priority boosts

@@ -61,3 +61,8 @@
 //   TRAPFRAME (p->trapframe, used by the trampoline)
 //   TRAMPOLINE (the same page as in the kernel)
 #define TRAPFRAME (TRAMPOLINE - PGSIZE)
+
+// mmap regions live in fixed-size slots below the trapframe.
+// Region i starts at MMAPSLOT(i), so no address search is needed.
+#define MMAPMAX     (1024 * 1024)
+#define MMAPSLOT(i) (TRAPFRAME - ((i) + 1) * (uint64)MMAPMAX)

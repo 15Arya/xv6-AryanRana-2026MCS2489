@@ -103,6 +103,11 @@ extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
+extern uint64 sys_mmap(void);
+extern uint64 sys_munmap(void);
+extern uint64 sys_strace(void);
+extern uint64 sys_pstat(void);
+extern uint64 sys_sysinfo(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -130,8 +135,73 @@ static uint64 (*syscalls[])(void) = {
   [SYS_mkdir]   = sys_mkdir,
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
+  [SYS_mmap]    = sys_mmap,
+  [SYS_munmap]  = sys_munmap,
+  [SYS_strace]  = sys_strace,
+  [SYS_pstat]   = sys_pstat,
+  [SYS_sysinfo] = sys_sysinfo,
   // clang-format on
 };
+
+// How strace prints each call. One letter per argument:
+// d = integer, p = pointer, s = string.
+static struct {
+  char *name;
+  char *args;
+} callinfo[] = {
+  // clang-format off
+  [SYS_fork]    = {"fork", ""},
+  [SYS_exit]    = {"exit", "d"},
+  [SYS_wait]    = {"wait", "p"},
+  [SYS_pipe]    = {"pipe", "p"},
+  [SYS_read]    = {"read", "dpd"},
+  [SYS_kill]    = {"kill", "d"},
+  [SYS_exec]    = {"exec", "sp"},
+  [SYS_fstat]   = {"fstat", "dp"},
+  [SYS_chdir]   = {"chdir", "s"},
+  [SYS_dup]     = {"dup", "d"},
+  [SYS_getpid]  = {"getpid", ""},
+  [SYS_sbrk]    = {"sbrk", "dd"},
+  [SYS_pause]   = {"pause", "d"},
+  [SYS_uptime]  = {"uptime", ""},
+  [SYS_open]    = {"open", "sd"},
+  [SYS_write]   = {"write", "dpd"},
+  [SYS_mknod]   = {"mknod", "sdd"},
+  [SYS_unlink]  = {"unlink", "s"},
+  [SYS_link]    = {"link", "ss"},
+  [SYS_mkdir]   = {"mkdir", "s"},
+  [SYS_close]   = {"close", "d"},
+  [SYS_sync]    = {"sync", ""},
+  [SYS_mmap]    = {"mmap", "pddddd"},
+  [SYS_munmap]  = {"munmap", "p"},
+  [SYS_strace]  = {"strace", "p"},
+  [SYS_pstat]   = {"pstat", "pd"},
+  [SYS_sysinfo] = {"sysinfo", "p"},
+  // clang-format on
+};
+
+// Print "[pid name] call(args)". Runs before the call, while the
+// arguments are still intact; exec() replaces the memory they are in.
+static void
+tracecall(struct proc *p, int num)
+{
+  char str[32];
+  char *args = callinfo[num].args;
+
+  printk("[%d %s] %s(", p->pid, p->name, callinfo[num].name);
+  for (int i = 0; args[i]; i++) {
+    uint64 a = argraw(i);
+    if (i > 0)
+      printk(", ");
+    if (args[i] == 'd')
+      printk("%d", (int)a);
+    else if (args[i] == 's' && fetchstr(a, str, sizeof(str)) >= 0)
+      printk("\"%s\"", str);
+    else
+      printk("0x%lx", a);
+  }
+  printk(")\n");
+}
 
 void
 syscall(void)
@@ -143,7 +213,13 @@ syscall(void)
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
+    int trace = (p->tracemask >> num) & 1;
+    if (trace)
+      tracecall(p, num);
     p->trapframe->a0 = syscalls[num]();
+    if (trace)
+      printk("[%d %s] %s = %ld\n", p->pid, p->name, callinfo[num].name,
+             (long)p->trapframe->a0);
   } else {
     printk("%d %s: unknown sys call %d\n", p->pid, p->name, num);
     p->trapframe->a0 = -1;

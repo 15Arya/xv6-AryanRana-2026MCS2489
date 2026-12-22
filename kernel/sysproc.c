@@ -6,6 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "pstat.h"
 
 uint64
 sys_exit(void)
@@ -57,7 +58,7 @@ sys_sbrk(void)
     // memory, vmfault() will allocate it.
     if (addr + n < addr)
       return -1;
-    if (addr + n > TRAPFRAME)
+    if (addr + n > usertop(myproc()))
       return -1;
     myproc()->sz += n;
   }
@@ -109,4 +110,43 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+// choose which of this process's system calls are printed.
+// children inherit the mask.
+uint64
+sys_strace(void)
+{
+  uint64 mask;
+
+  argaddr(0, &mask);
+  myproc()->tracemask = mask;
+  return 0;
+}
+
+uint64
+sys_pstat(void)
+{
+  uint64 addr;
+  int max;
+
+  argaddr(0, &addr);
+  argint(1, &max);
+  return kpstat(addr, max);
+}
+
+uint64
+sys_sysinfo(void)
+{
+  uint64 addr;
+  struct sysinfo si;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr);
+  memset(&si, 0, sizeof(si));
+  kmemstat(&si.freepages, &si.totalpages);
+  acquire(&tickslock);
+  si.uptime = ticks;
+  release(&tickslock);
+  return copyout(p->pagetable, p->sz, addr, (char *)&si, sizeof(si));
 }

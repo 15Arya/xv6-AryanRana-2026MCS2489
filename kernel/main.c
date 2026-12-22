@@ -14,7 +14,7 @@ main()
     consoleinit();
     printkinit();
     printk("\n");
-    printk("xv6 kernel is booting\n");
+    printk("xv6-aryan: xv6 extended by Aryan Rana\n");
     printk("\n");
     kinit();            // physical page allocator
     kvminit();          // create kernel page table

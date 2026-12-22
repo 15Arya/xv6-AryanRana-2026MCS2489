@@ -76,6 +76,16 @@ struct trapframe {
   /* 280 */ uint64 t6;
 };
 
+// One mmap() region. Its address is MMAPSLOT(index in p->vma).
+struct vma {
+  int used;
+  int npages;
+  int prot;       // PROT_*
+  int flags;      // MAP_*
+  struct file *f; // 0 for an anonymous region
+  uint off;       // file offset of the first page
+};
+
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Per-process state
@@ -88,6 +98,11 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  int queue;            // MLFQ level, 0 is highest
+  int slice;            // Ticks used at this level
+  uint64 lastrun;       // When last picked, for round robin
+  uint cputicks;        // Total CPU ticks used
+  uint nsched;          // Times picked by the scheduler
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
@@ -101,4 +116,7 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  struct vma vma[NVMA];        // mmap regions
+  uint64 tracemask;            // System calls to trace, one bit each
+  uint cowfaults;              // Pages copied because of COW
 };
